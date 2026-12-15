@@ -28,6 +28,46 @@ APP_NAME = "GARW Dash Simulator"
 LOG_NAME = "simulator_log.txt"
 
 
+# Data folders the IC7 keeps beside screen_configs (/opt/IC7/<name>/). The
+# simulator mirrors each as a sibling of screen_configs/, so a dash's data
+# (e.g. the LapTimer's MAC file and session logs) doesn't fill the settings
+# folder. The patterns are that folder's files, used once to move copies an
+# older simulator left in screen_configs/.
+DATA_DIRS = {
+    "laptimerdata": ["GPS_MAC_Address.txt", "Racebox_MAC_Address.txt",
+                     "UserTracks.txt", "index.txt", "unit_logs.txt",
+                     "laptimer_config.bak", "accel_log.csv", "accel_runs.csv",
+                     "laptimer_diag_*.txt", "best_*", "ref_*",
+                     "S[0-9][0-9][0-9][0-9]_*"],
+}
+
+
+def move_data_files(configs):
+    """Move data-folder files an older simulator wrote into screen_configs/ to
+    their own folder (never overwriting). Returns the names moved."""
+    import fnmatch
+    moved = []
+    try:
+        names = os.listdir(configs)
+    except OSError:
+        return moved
+    for folder, patterns in DATA_DIRS.items():
+        dest = os.path.join(os.path.dirname(os.path.normpath(configs)), folder)
+        for n in names:
+            base = n[:-4] if n.endswith(".bak") else n
+            if not any(fnmatch.fnmatch(n, pt) or fnmatch.fnmatch(base, pt) for pt in patterns):
+                continue
+            src, dst = os.path.join(configs, n), os.path.join(dest, n)
+            if os.path.isfile(src) and not os.path.exists(dst):
+                try:
+                    os.makedirs(dest, exist_ok=True)
+                    shutil.move(src, dst)
+                    moved.append(n)
+                except OSError:
+                    pass
+    return moved
+
+
 class Paths(object):
     def __init__(self, mode, bundle, user):
         self.mode = mode                     # "source" | "portable" | "documents"
@@ -36,6 +76,7 @@ class Paths(object):
         self.qmlcompat = os.path.join(bundle, "qmlcompat")
         self.dashes = os.path.join(user, "dashes")
         self.configs = os.path.join(user, "screen_configs")
+        self.laptimerdata = os.path.join(user, "laptimerdata")   # /opt/IC7/laptimerdata
         self.log = os.path.join(user, LOG_NAME) if mode != "source" else None
         self.note = ""                       # why this folder was chosen (if noteworthy)
 

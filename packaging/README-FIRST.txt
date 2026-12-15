@@ -9,6 +9,8 @@ WHAT'S IN THIS FOLDER
   dashes/                           your dashes, one folder each -- edit freely
   screen_configs/                   settings the dashes save (like the car's
                                     /opt/.../screen_configs)
+  laptimerdata/                     LapTimer data: GPS MAC file, tracks you
+                                    add, session logs (created when used)
 
 Keep these together. If the app can't find a writable dashes/ folder next to
 it, it uses  Documents/GARW Dash Simulator/  instead (filled with the sample

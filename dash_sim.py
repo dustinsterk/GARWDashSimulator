@@ -16,6 +16,7 @@ Run:  python dash_sim.py
 Deps: PySide6   (pip install -r requirements.txt)
 """
 
+import re
 import os
 import sys
 import json
@@ -42,6 +43,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 import hot_reload    # noqa: E402  (needs the Qt binding imported above)
+import hw_sim        # noqa: E402  simulated GPS (RaceBox) + TPMS hardware
 import app_paths     # noqa: E402
 # Folder layout: next to this script when run from source; for packaged apps
 # an editable dashes/ beside the app, else Documents/GARW Dash Simulator/.
@@ -131,6 +133,8 @@ class DashData(QObject):
     symbols2dataChanged        = Signal()
     can203dataChanged          = Signal()
     canasciidataChanged        = Signal()
+    screensdataChanged         = Signal()
+    simLibraryUrlChanged       = Signal()
 
     def __init__(self):
         super().__init__()
@@ -155,6 +159,8 @@ class DashData(QObject):
             "symbols2data": 0,
             "can203data": [0] * 16,
             "canasciidata": "",
+            "screensdata": [],            # library dash names (see MainWindow)
+            "simLibraryUrl": "",          # simulator only: dashes/ as a URL
         }
 
     def _notify(self, key):
@@ -211,6 +217,43 @@ class DashData(QObject):
     symbols2data       = Property(int,   _g("symbols2data"),       notify=symbols2dataChanged)
     can203data         = Property(list,  _g("can203data"),         notify=can203dataChanged)
     canasciidata       = Property(str,   _g("canasciidata"),       notify=canasciidataChanged)
+    # the library dashes (folder names), as the car lists /opt/IC7/library
+    screensdata        = Property(list,  _g("screensdata"),        notify=screensdataChanged)
+    # Simulator only (the firmware has no such field): where the library dashes
+    # are, as a folder URL ending in "/". A dash that loads another library dash
+    # can use it in place of "file:/opt/IC7/library/" when it is set.
+    simLibraryUrl      = Property(str,   _g("simLibraryUrl"),      notify=simLibraryUrlChanged)
+
+
+# ---------------------------------------------------------------------------
+#  The car's dash library (/opt/IC7/library) on this computer
+# ---------------------------------------------------------------------------
+LIBRARY_DIR = "/opt/IC7/library"
+_library_hint_cb = None          # set by MainWindow: shows the hint in the status bar
+_library_hinted = False
+
+
+def library_link_command():
+    """The one-time command that makes /opt/IC7/library this computer's dashes/
+    folder, so a dash that loads another library dash the way the car does
+    (e.g. the LapTimer's Down-arrow companion) finds it."""
+    if sys.platform.startswith("win"):
+        return 'mkdir C:\\opt\\IC7 & mklink /J C:\\opt\\IC7\\library "%s"' % DASHES_DIR
+    return 'sudo mkdir -p /opt/IC7 && sudo ln -s "%s" /opt/IC7/library' % DASHES_DIR
+
+
+def _note_library_miss(msg):
+    global _library_hinted
+    if _library_hinted or "/opt/IC7/library/" not in msg or os.path.isdir(LIBRARY_DIR):
+        return
+    _library_hinted = True
+    sys.stderr.write(
+        "\n[dash_sim] A dash tried to load another library dash from %s (the unit's\n"
+        "  library folder), which doesn't exist on this computer. To test that here,\n"
+        "  link it to your dashes folder once, then reload:\n\n      %s\n\n"
+        % (LIBRARY_DIR, library_link_command()))
+    if _library_hint_cb:
+        _library_hint_cb()
 
 
 # ---------------------------------------------------------------------------
@@ -288,10 +331,50 @@ class FileIO(QObject):
                 return os.path.join(*tail)
         return parts[-1]                      # basename
 
+    def _src_parts(self):
+        s = self._source
+        if s.startswith("file://"):
+            s = QUrl(s).toLocalFile()
+        return [p for p in s.replace("\\", "/").split("/") if p and p not in (".", "..")]
+
     def _sandbox_path(self):
+        # /opt/IC7/<data folder>/... (e.g. laptimerdata) -> a folder of the same
+        # name beside screen_configs/, keeping sub-folders; everything else ->
+        # screen_configs/
+        parts = self._src_parts()
+        for d in app_paths.DATA_DIRS:
+            if d in parts[:-1]:
+                root = os.path.dirname(os.path.normpath(FileIO.config_dir or "."))
+                return os.path.join(root, d, *parts[parts.index(d) + 1:])
         return os.path.join(FileIO.config_dir, self._rel(self._source))
 
     def _seed_path(self):
+        # a file in dashes/ by its real path (a dash using simLibraryUrl), read-only
+        p = self._source[7:] if self._source.startswith("file://") else self._source
+        if re.match(r"^/[A-Za-z]:[/\\]", p):            # /C:/... -> C:/... (Windows)
+            p = p[1:]
+        if os.path.isabs(p):
+            ap, root = os.path.normcase(os.path.abspath(p)), os.path.normcase(os.path.abspath(DASHES_DIR))
+            if ap.startswith(root + os.sep) and os.path.isfile(p):
+                return p
+        # another library dash's file, addressed the way the car does
+        # (/opt/IC7/library/<Name>/...): the matching folder in dashes/
+        lp = self._src_parts()
+        if "library" in lp[:-2]:
+            k = len(lp) - 1 - lp[::-1].index("library")
+            cand = os.path.join(DASHES_DIR, *lp[k + 1:])
+            if os.path.isfile(cand):
+                return cand
+        # A file inside the dash's own folder, addressed the way the car does
+        # (/opt/IC7/library/<Dash>/trackdb/tracks.txt): keep the part after the
+        # dash's folder name, so files in sub-folders are found too.
+        parts = self._src_parts()
+        name = os.path.basename(os.path.normpath(FileIO.dash_dir or ""))
+        if name and name in parts[:-1]:
+            tail = parts[len(parts) - 1 - parts[::-1].index(name) + 1:]
+            cand = os.path.join(FileIO.dash_dir, *tail)
+            if os.path.isfile(cand):
+                return cand
         return os.path.join(FileIO.dash_dir, os.path.basename(self._rel(self._source)))
 
     def _load_text(self):
@@ -550,6 +633,16 @@ class MainWindow(QMainWindow):
         # same instance means a dash works with whichever name it references.
         self.view.rootContext().setContextProperty("rpmtest", self.data)
         self.view.rootContext().setContextProperty("realtimedata", self.data)
+        # Simulated add-on hardware, published under the firmware's own names:
+        # raceboxdata (Bluetooth RaceBox GPS) and tpms (tire pressures). The GPS
+        # drives its course at the Speed slider / Demo speed.
+        self.gps = hw_sim.RaceBoxSim(
+            lambda: self.data._v.get("speeddata", 0) or 0, self)
+        self.tpms = hw_sim.TpmsSim(self)
+        # Hidden (and not published) until revealed: Shift + double-click the
+        # "Dash:" label. See _toggle_hw().
+        self._hw_shown = False
+        self.hw_boxes = []
 
         stage_qml = _find_stage()
         if not os.path.isfile(stage_qml):
@@ -593,7 +686,18 @@ class MainWindow(QMainWindow):
                 folder_btn.setToolTip(DASHES_DIR + "\n\n" + PATHS.note)
             else:
                 self.statusBar().showMessage("Dashes folder: " + DASHES_DIR, 8000)
+        moved = app_paths.move_data_files(PATHS.configs)
+        if moved:
+            sys.stderr.write("[dash_sim] moved %d LapTimer data file(s) from screen_configs/ "
+                             "to laptimerdata/: %s\n" % (len(moved), ", ".join(sorted(moved))))
+        global _library_hint_cb
+        _library_hint_cb = lambda: self.statusBar().showMessage(
+            "A dash tried to load a library dash from /opt/IC7/library. To test that here, "
+            "run once in a terminal:  " + library_link_command(), 0)
         self.dashes = self._load_dash_list()
+        self.data.set("simLibraryUrl", QUrl.fromLocalFile(DASHES_DIR).toString().rstrip("/") + "/")
+        self.data.set("screensdata", sorted({os.path.basename(os.path.normpath(d["dir"]))
+                                             for d in self.dashes if d.get("main")}))
         # main entries read "---GTDash---" (and are bold, below) so each
         # dash stands out from the component files listed after it
         self.dash_combo.addItems([("---%s---" % d["name"]) if d.get("main") else d["name"]
@@ -655,6 +759,11 @@ class MainWindow(QMainWindow):
 
     def eventFilter(self, obj, event):
         et = event.type()
+        # Shift + double-click on the "Dash:" label shows / hides the simulated hardware
+        if et == QEvent.MouseButtonDblClick and obj is getattr(self, "dash_lbl", None) \
+                and event.modifiers() & Qt.ShiftModifier:
+            self._toggle_hw()
+            return True
         if et in (QEvent.KeyPress, QEvent.KeyRelease) and isinstance(event, QKeyEvent):
             key = event.key()
             if key == Qt.Key_F5:
@@ -820,6 +929,55 @@ class MainWindow(QMainWindow):
         base = self.dashes[idx]["dir"] if 0 <= idx < len(self.dashes) else ""
         names = [os.path.relpath(p, base) if base else os.path.basename(p) for p in changed]
         self._reload_dash(", ".join(names[:3]) + (" +%d" % (len(names) - 3) if len(names) > 3 else ""))
+
+    def _toggle_hw(self):
+        """Show / hide the simulated hardware. Hidden, the GPS and TPMS objects are
+        not published (a dash sees an IC7 without them); shown, they are. The
+        dash reloads so it picks up the change."""
+        self._hw_shown = not self._hw_shown
+        ctx = self.view.rootContext()
+        if self._hw_shown:
+            ctx.setContextProperty("raceboxdata", self.gps)
+            ctx.setContextProperty("tpms", self.tpms)
+            # Simulate GPS starts on: tick the box quietly and pair here, so the
+            # dash reloads once (below) rather than once more for the pairing
+            en = self.hw_boxes[0].enable_box
+            en.blockSignals(True)
+            en.setChecked(True)
+            en.blockSignals(False)
+            self.gps.set_enabled(True)
+            hw_sim.pair_mac_file(PATHS.laptimerdata)
+        else:
+            # GPS off without telling the dash: it is unloaded just below, and a
+            # "link lost" it reacts to would run against it while it is torn down
+            self.gps.blockSignals(True)
+            self.hw_boxes[0].enable_box.setChecked(False)
+            self.gps.blockSignals(False)
+            ctx.setContextProperty("raceboxdata", None)
+            ctx.setContextProperty("tpms", None)
+        for b in self.hw_boxes:
+            b.setVisible(self._hw_shown)
+        if self._hw_shown:
+            QTimer.singleShot(0, lambda: self.hw_boxes[0].parentWidget() and
+                              self._scroll_to(self.hw_boxes[0]))
+        self.statusBar().showMessage("Simulated hardware %s"
+                                     % ("on: GPS streaming, TPMS ready" if self._hw_shown else "off"), 5000)
+        self._reload_dash("hardware " + ("on" if self._hw_shown else "off"))
+
+    def _scroll_to(self, w):
+        p = w.parentWidget()
+        while p is not None and not isinstance(p, QScrollArea):
+            p = p.parentWidget()
+        if p is not None:
+            p.ensureWidgetVisible(w, 0, 40)
+
+    def _pair_gps(self):
+        """Turning the GPS on pairs it like the Genie would: if no MAC is set,
+        write GPS_MAC_Address.txt (dashes read it on load), then reload."""
+        if hw_sim.pair_mac_file(PATHS.laptimerdata):
+            self.statusBar().showMessage(
+                "GPS paired: wrote laptimerdata/GPS_MAC_Address.txt (%s)" % hw_sim.SIM_MAC, 8000)
+            self._reload_dash("GPS paired")
 
     def _reload_dash(self, why=""):
         idx = self.dash_combo.currentIndex()
@@ -1020,7 +1178,8 @@ class MainWindow(QMainWindow):
 
         # dash selector + demo toggle
         top = QHBoxLayout()
-        top.addWidget(QLabel("Dash:"))
+        self.dash_lbl = QLabel("Dash:")
+        top.addWidget(self.dash_lbl)
         self.dash_combo = QComboBox()
         self.dash_combo.currentIndexChanged.connect(self._on_dash_changed)
         top.addWidget(self.dash_combo, 1)
@@ -1203,6 +1362,13 @@ class MainWindow(QMainWindow):
         ov.addWidget(self.trip)
         v.addWidget(g_od)
         self.analog_rows += [self.odo, self.trip]
+
+        # --- simulated hardware: GPS (RaceBox) and TPMS ---
+        self.hw_boxes = [hw_sim.gps_group(self.gps, on_enable=self._pair_gps),
+                         hw_sim.tpms_group(self.tpms)]
+        for b in self.hw_boxes:
+            b.setVisible(False)
+            v.addWidget(b)
 
         # reset
         reset = QPushButton("Reset to idle")
@@ -1500,6 +1666,7 @@ def _qt_message_filter(mode, ctx, msg):
     if shader_noise:
         return
     _RECENT_QML_MSGS.append(msg)
+    _note_library_miss(msg)
     del _RECENT_QML_MSGS[:-20]
     stream = sys.stderr
     if stream is None:          # windowed build without a log: nowhere to write

@@ -57,6 +57,31 @@ only the dash's own QML state (an open menu, a running animation) restarts.
 
 **Console output in the packaged apps:** on Windows run *GARW Dash Simulator Console.exe*; on macOS double-click *Run with Terminal.command* (both ship in the release zip). Output is also written to `simulator_log.txt` beside `dashes/`.
 
+**Data folders.** Files a dash keeps in `/opt/IC7/laptimerdata/` on the unit
+(the GPS MAC file, user tracks, session logs and summaries) go to a
+`laptimerdata/` folder beside `screen_configs/`, not into the settings folder.
+LapTimer files an older simulator put in `screen_configs/` are moved there once,
+on start-up.
+
+**Dashes that load other dashes.** A dash can load another library dash, as
+the unit does from `/opt/IC7/library/<Name>/` (for example, a "second page"
+dash shown on the Down arrow). The simulator lists your `dashes/` folders as
+`realtimedata.screensdata`, and sets `realtimedata.simLibraryUrl` (simulator
+only; the firmware has no such field) to your `dashes/` folder as a URL ending
+in `/`. Use it in place of the device path when it is set:
+
+```qml
+readonly property string libraryRoot: (rt && rt.simLibraryUrl) ? "" + rt.simLibraryUrl
+                                                               : "file:/opt/IC7/library/"
+```
+
+A dash that always uses `/opt/IC7/library` can still be tested by linking that
+path to your `dashes/` folder once (the simulator prints the exact command if a
+dash tries it without the link):
+
+* macOS / Linux: `sudo mkdir -p /opt/IC7 && sudo ln -s "/path/to/dashes" /opt/IC7/library`
+* Windows (Command Prompt): `mkdir C:\opt\IC7 & mklink /J C:\opt\IC7\library "C:\path\to\dashes"`
+
 ## Building the apps
 
 `.github/workflows/build.yml` builds both versions for macOS and Windows with
