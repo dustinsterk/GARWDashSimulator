@@ -103,7 +103,7 @@ jobs:
       - name: Assemble release folder
         run: |
           OUT="release/$APP"
-          mkdir -p "$OUT/screen_configs"
+          mkdir -p "$OUT/screen_configs" "$OUT/laptimerdata"
           if [ "$RUNNER_OS" = "macOS" ]; then
             cp -R "dist/$APP.app" "$OUT/"
             cp "packaging/Run with Terminal.command" "$OUT/"
