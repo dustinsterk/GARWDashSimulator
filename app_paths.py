@@ -271,3 +271,48 @@ def install_log(paths):
     sys.stderr.write("[%s] app executable: %s\n" % (APP_NAME, sys.executable))
     if paths.note:
         sys.stderr.write("[%s] %s\n" % (APP_NAME, paths.note))
+
+
+_NO_NAP = None
+
+
+def macos_no_app_nap(reason="IC7 dash simulator: live GPS / timers"):
+    """macOS: keep App Nap off for this process. Without it, a simulator window
+    behind other windows has its timers slowed down (the simulated GPS, the
+    dash's own timers), which makes lap times and traces wrong. Uses
+    NSProcessInfo beginActivityWithOptions:reason: through the Objective-C
+    runtime (no extra packages). Returns True if it was switched off."""
+    global _NO_NAP
+    if sys.platform != "darwin" or _NO_NAP is not None:
+        return bool(_NO_NAP)
+    try:
+        import ctypes
+        import ctypes.util
+        ctypes.cdll.LoadLibrary("/System/Library/Frameworks/Foundation.framework/Foundation")
+        objc = ctypes.cdll.LoadLibrary(ctypes.util.find_library("objc"))
+        objc.objc_getClass.restype = ctypes.c_void_p
+        objc.objc_getClass.argtypes = [ctypes.c_char_p]
+        objc.sel_registerName.restype = ctypes.c_void_p
+        objc.sel_registerName.argtypes = [ctypes.c_char_p]
+        addr = ctypes.cast(objc.objc_msgSend, ctypes.c_void_p).value
+
+        def send(restype, *argtypes):        # objc_msgSend with an exact prototype (arm64)
+            return ctypes.CFUNCTYPE(restype, ctypes.c_void_p, ctypes.c_void_p, *argtypes)(addr)
+        sel = objc.sel_registerName
+        info = send(ctypes.c_void_p)(objc.objc_getClass(b"NSProcessInfo"), sel(b"processInfo"))
+        text = send(ctypes.c_void_p, ctypes.c_char_p)(objc.objc_getClass(b"NSString"),
+                                                       sel(b"stringWithUTF8String:"), reason.encode("utf-8"))
+        # NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical
+        opts = 0x00FFFFFF & ~(1 << 20) | 0xFF00000000
+        token = send(ctypes.c_void_p, ctypes.c_uint64, ctypes.c_void_p)(
+            info, sel(b"beginActivityWithOptions:reason:"), opts, text)
+        if not token:
+            _NO_NAP = False
+            return False
+        send(ctypes.c_void_p)(token, sel(b"retain"))   # held for the life of the process
+        _NO_NAP = token
+        return True
+    except Exception as e:
+        sys.stderr.write("[dash_sim] couldn't switch App Nap off: %s\n" % e)
+        _NO_NAP = False
+        return False

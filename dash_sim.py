@@ -296,7 +296,7 @@ class FileIO(QObject):
         super().__init__(parent)
         self._source = ""
         self._mode = None        # "r" or "w" while a line-based file is open
-        self._wbuf = []          # pending write text
+        self._fh = None          # the file open for writing (written through, like the car)
         self._rlines = []        # loaded lines for readopenfile()
 
     def _get_source(self):
@@ -422,18 +422,39 @@ class FileIO(QObject):
     # -- line-based API (matches the car's *_main.qml usage) -------------
     @Slot()
     def open(self):
-        """Open/truncate for writing (buffered until close())."""
+        """Open/truncate for writing. Like the car, every writetoopenfile() goes
+        straight to the file: a log kept open for a whole session (the LapTimer's)
+        is on disk as it grows, and nothing is lost if the dash is reloaded."""
+        self._close_fh()
         self._mode = "w"
-        self._wbuf = []
+        path = self._sandbox_path()
+        try:
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            self._fh = open(path, "w", encoding="utf-8", newline="")
+        except Exception as e:
+            self._fh = None
+            self.error.emit("FileIO.open(): %s" % e)
 
     @Slot(str)
     @Slot(float)
     @Slot(int)
     def writetoopenfile(self, text):
-        if self._mode != "w":
-            self._mode = "w"
-            self._wbuf = []
-        self._wbuf.append(text if isinstance(text, str) else str(text))
+        if self._mode != "w" or self._fh is None:
+            self.open()
+        if self._fh is not None:
+            try:
+                self._fh.write(text if isinstance(text, str) else str(text))
+                self._fh.flush()
+            except Exception as e:
+                self.error.emit("FileIO.writetoopenfile(): %s" % e)
+
+    def _close_fh(self):
+        if self._fh is not None:
+            try:
+                self._fh.close()
+            except Exception:
+                pass
+            self._fh = None
 
     @Slot()
     def openforreading(self):
@@ -454,16 +475,8 @@ class FileIO(QObject):
 
     @Slot()
     def close(self):
-        if self._mode == "w":
-            path = self._sandbox_path()
-            try:
-                os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-                with open(path, "w", encoding="utf-8") as f:
-                    f.write("".join(self._wbuf))
-            except Exception as e:
-                self.error.emit("FileIO.close()/write: %s" % e)
+        self._close_fh()
         self._mode = None
-        self._wbuf = []
         self._rlines = []
 
 
@@ -478,7 +491,7 @@ INPUT_BITS = [
     ("Main beam",         0x10),
     ("Left indicator",    0x40),
     ("Right indicator",   0x80),
-    ("Brake",             0x100),
+    ("Brake warning",     0x100),     # the red BRK lamp (with the handbrake), not the pedal
     ("Oil warn",          0x200),
     ("Seatbelt",          0x400),
     ("Side lights",       0x800),
@@ -639,6 +652,12 @@ class MainWindow(QMainWindow):
         self.gps = hw_sim.RaceBoxSim(
             lambda: self.data._v.get("speeddata", 0) or 0, self)
         self.tpms = hw_sim.TpmsSim(self)
+        # a lap driver (GPS panel) drives speed, rpm, gear and the brake light
+        self.gps.on_drive = self._on_lap_drive
+        self._lap_gear, self._lap_state = 1, None
+        # webcontrol: phone sound (say / beep), played here by the computer
+        self.webctl = hw_sim.WebControlSim(self)
+        self.webctl.listeners.append(self.gps.hear)   # a lap driver takes coaching
         # Hidden (and not published) until revealed: Shift + double-click the
         # "Dash:" label. See _toggle_hw().
         self._hw_shown = False
@@ -931,7 +950,7 @@ class MainWindow(QMainWindow):
         self._reload_dash(", ".join(names[:3]) + (" +%d" % (len(names) - 3) if len(names) > 3 else ""))
 
     def _toggle_hw(self):
-        """Show / hide the simulated hardware. Hidden, the GPS and TPMS objects are
+        """Show / hide the simulated hardware. Hidden, the GPS, TPMS and phone-sound objects are
         not published (a dash sees an IC7 without them); shown, they are. The
         dash reloads so it picks up the change."""
         self._hw_shown = not self._hw_shown
@@ -939,6 +958,7 @@ class MainWindow(QMainWindow):
         if self._hw_shown:
             ctx.setContextProperty("raceboxdata", self.gps)
             ctx.setContextProperty("tpms", self.tpms)
+            ctx.setContextProperty("webcontrol", self.webctl)
             # Simulate GPS starts on: tick the box quietly and pair here, so the
             # dash reloads once (below) rather than once more for the pairing
             en = self.hw_boxes[0].enable_box
@@ -955,13 +975,14 @@ class MainWindow(QMainWindow):
             self.gps.blockSignals(False)
             ctx.setContextProperty("raceboxdata", None)
             ctx.setContextProperty("tpms", None)
+            ctx.setContextProperty("webcontrol", None)
         for b in self.hw_boxes:
             b.setVisible(self._hw_shown)
         if self._hw_shown:
             QTimer.singleShot(0, lambda: self.hw_boxes[0].parentWidget() and
                               self._scroll_to(self.hw_boxes[0]))
         self.statusBar().showMessage("Simulated hardware %s"
-                                     % ("on: GPS streaming, TPMS ready" if self._hw_shown else "off"), 5000)
+                                     % ("on: GPS streaming, TPMS ready, phone sound on" if self._hw_shown else "off"), 5000)
         self._reload_dash("hardware " + ("on" if self._hw_shown else "off"))
 
     def _scroll_to(self, w):
@@ -1363,9 +1384,10 @@ class MainWindow(QMainWindow):
         v.addWidget(g_od)
         self.analog_rows += [self.odo, self.trip]
 
-        # --- simulated hardware: GPS (RaceBox) and TPMS ---
+        # --- simulated hardware: GPS (RaceBox), TPMS and phone sound ---
         self.hw_boxes = [hw_sim.gps_group(self.gps, on_enable=self._pair_gps),
-                         hw_sim.tpms_group(self.tpms)]
+                         hw_sim.tpms_group(self.tpms),
+                         hw_sim.sound_group(self.webctl)]
         for b in self.hw_boxes:
             b.setVisible(False)
             v.addWidget(b)
@@ -1534,6 +1556,10 @@ class MainWindow(QMainWindow):
         speed = v * vmax
         shift_prog = (rpm / (upshift[gear - 1] * redline)
                       if phase == "accel" and 1 <= gear < n_gears else 0.0)
+        # A lap driver on the simulated GPS owns speed, rpm, gear and braking
+        if self.gps.driving() and self._lap_state:
+            speed, rpm, gear, braking, shift_prog = self._lap_state
+            phase = "decel" if braking else "accel"
 
         # Round display values to whole numbers (the dashes show these directly,
         # so raw floats would render as ugly long decimals).
@@ -1572,9 +1598,11 @@ class MainWindow(QMainWindow):
 
         # ---- inputs: a startup lamp-test flash + contextual toggles ----------
         blink        = int(self.demo_phase * 4) % 2 == 0
-        lamp         = t < 0.10                       # key-on self-test each cycle
+        # (a lap driver on the simulated GPS is out on track: no key-on lamp test,
+        #  and the parked-car lamps - handbrake, door, seatbelt - stay off)
+        driving      = self.gps.driving()
+        lamp         = t < 0.10 and not driving       # key-on self-test each cycle
         night        = 0.30 < t < 0.62               # lights-on stretch
-        decel        = phase == "decel"               # braking phase
         hard_accel   = phase == "accel" and rpm > 0.6 * redline
         near_redline = shift_prog > 0.90             # approaching the shift point
 
@@ -1584,15 +1612,15 @@ class MainWindow(QMainWindow):
         self._demo_input(0x10,       night)                         # main beam
         self._demo_input(0x800,      night or lamp)                 # side lights
         self._demo_input(0x08,       night)                         # rear fog
-        # braking / traction
-        self._demo_input(0x100,      decel or lamp)                 # brake
-        self._demo_input(0x20000,    decel or lamp)                 # ABS
+        # braking / traction (the brake and ABS inputs are warning lamps: lamp test only)
+        self._demo_input(0x100,      lamp)                          # brake warning
+        self._demo_input(0x20000,    lamp)                          # ABS warning
         self._demo_input(0x10000,    hard_accel or lamp)            # traction ctrl
         self._demo_input(0x10000000, (0.62 < t < 0.90) or lamp)     # TC off
         # occupant / access (on at key-on, then settle as the car sets off)
-        self._demo_input(0x400,      lamp or t < 0.15)              # seatbelt
-        self._demo_input(0x4000,     lamp or t < 0.06)              # door open
-        self._demo_input(0x8000000,  lamp or t < 0.06)              # handbrake
+        self._demo_input(0x400,      lamp or (t < 0.15 and not driving))   # seatbelt
+        self._demo_input(0x4000,     lamp or (t < 0.06 and not driving))   # door open
+        self._demo_input(0x8000000,  lamp or (t < 0.06 and not driving))   # handbrake
         self._demo_input(0x4000000,  False)                         # reverse: never in the demo
         # warning lamps -- only during the self-test, so the drive looks healthy
         self._demo_input(0x02,       lamp)                          # battery warn
@@ -1624,6 +1652,42 @@ class MainWindow(QMainWindow):
         self.o2.set_real(o2v)
         self.odo.set_real(odo)
         self.trip.set_real(trip / 10.0)        # trip slider value = data / 10
+        self.gear.blockSignals(True)
+        self.gear.setCurrentIndex(gear if 0 <= gear < self.gear.count() else 0)
+        self.gear.blockSignals(False)
+
+    def _on_lap_drive(self, kmh, pedal):
+        """The GPS panel's lap driver moved the car: speed, gear (up- and
+        downshifts), rpm and shift lights follow it. (Not the brake input:
+        on the IC7 that's the brake warning lamp, not the pedal.) While the Demo
+        runs, it applies these along with everything else it animates."""
+        redline = self.rpm.slider.maximum() * self.rpm.scale
+        vmax = self.speed.slider.maximum() * self.speed.scale * 0.92
+        idle = 800 if redline >= 4000 else redline * 0.12
+        reach = [0.20, 0.34, 0.50, 0.70, 0.95, 1.30]      # as the Demo's gearbox
+
+        def rpm_in(g):
+            return redline * (kmh / vmax) / reach[g - 1]
+        g = self._lap_gear
+        if pedal == "on" and g < len(reach) and rpm_in(g) > 0.86 * redline:
+            g += 1
+        while g > 1 and rpm_in(g) < 0.45 * redline and rpm_in(g - 1) < 0.85 * redline:
+            g -= 1
+        self._lap_gear = g
+        rpm = max(idle, min(rpm_in(g), 0.95 * redline))
+        shift_prog = rpm / (0.86 * redline) if pedal == "on" and g < len(reach) else 0.0
+        self._lap_state = (round(kmh), round(rpm), g, pedal == "brake", shift_prog)
+        if self.demo_timer.isActive():
+            return
+        speed, rpm, gear, braking, shift_prog = self._lap_state
+        self.data.set("speeddata", speed)
+        self.data.set("rpmdata", rpm)
+        self.data.set("geardata", gear)
+        self._demo_input(0x80000, shift_prog > 0.90)         # shift lights
+        self._demo_input(0x100000, shift_prog > 0.95)
+        self._demo_input(0x200000, shift_prog > 0.98)
+        self.speed.set_real(speed)
+        self.rpm.set_real(rpm)
         self.gear.blockSignals(True)
         self.gear.setCurrentIndex(gear if 0 <= gear < self.gear.count() else 0)
         self.gear.blockSignals(False)
@@ -1683,6 +1747,7 @@ def main():
     # env var QT_QUICK_BACKEND=software before launching (see README).
     app = QApplication(sys.argv)
     app.setApplicationName("IC7 Dash Simulator")
+    app_paths.macos_no_app_nap()      # macOS: timers keep full speed behind other windows
     app.setFont(QFont(app.font().family(), 10))
     # Register the FileIO type so dash screens can `import FileIO 1.0`.
     qmlRegisterType(FileIO, "FileIO", 1, 0, "FileIO")

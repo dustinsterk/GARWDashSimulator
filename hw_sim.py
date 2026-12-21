@@ -12,7 +12,12 @@ Exposes the same QML objects the IC7 firmware does, so a dash that uses them
       signals      connectedChanged(bool), statusUpdated(str)
       Like the firmware, it only streams after the dash calls connectToDevice().
       The simulated car drives a built-in course (through the start/finish line
-      and every split point, in order) at the Speed slider / Demo speed.
+      and every split point, in order) at the Speed slider / Demo speed - or,
+      with a lap driver (Driver: clean / mixed / messy), like a person on a
+      track day: consistent, with habits in some corners that last a few laps,
+      and it takes coaching - a tip the dash says on the phone (webcontrol.say,
+      "Turn 3, brake later") is applied to the corner ahead (see lap_driver.py).
+      The lap driver also drives the dash's speed, rpm and gear.
 
   tpms         tire pressures (IC7 app 6.03+), tires 0 FL, 1 FR, 2 RL, 3 RR
       source "off" | "usb" | "can", units, receiverConnected, warning, canStatus
@@ -26,7 +31,18 @@ Exposes the same QML objects the IC7 firmware does, so a dash that uses them
       pairingTyre     tire being paired (-1 = none), pairingMessage
       pressureText(i) e.g. "32.0 psi";  thresholdText(kPa) e.g. "25.0 psi" / "off"
 
-The panel builders gps_group() / tpms_group() return ready-made QGroupBoxes
+  webcontrol   phone sound (IC7 test builds after 6.15): the IC7 has no speaker,
+      so a phone on its Wi-Fi with the web page open makes the sound
+      say(text)                  speak up to 200 letters; true if a phone listens
+      beep(pitch Hz, ms, times)  true if a phone listens
+      soundPhones                phones listening now
+      soundBusy                  true until the last say() / beep() has played
+      soundFinished(reported)    once, after the last one (reported = false if
+                                 the phone didn't answer: ~3 s late)
+      Here the computer speaks (its own OS voice) and beeps instead. Sentences
+      play in order, each after the one before; beeps play at once.
+
+The panel builders gps_group() / tpms_group() / sound_group() return ready-made QGroupBoxes
 for the simulator's control panel. They start hidden, with the objects not
 published to QML: Shift + double-click the "Dash:" label to show them (with
 Simulate GPS switched on and paired); the same again hides them. Works with PySide6 (Qt 6) and PyQt5 (Qt 5):
@@ -39,17 +55,20 @@ import re
 import sys
 import time
 
+import os_sound
+import lap_driver
+
 if "PySide6.QtCore" in sys.modules:
     from PySide6.QtCore import Qt, QObject, QTimer, Signal, Slot, Property
     from PySide6.QtWidgets import (QGroupBox, QVBoxLayout, QHBoxLayout, QLabel, QSizePolicy,
                                    QCheckBox, QComboBox, QSpinBox, QDoubleSpinBox,
-                                   QSlider, QWidget, QStyleFactory)
+                                   QSlider, QWidget, QStyleFactory, QPushButton)
 else:
     from PyQt5.QtCore import (Qt, QObject, QTimer, pyqtSignal as Signal,
                               pyqtSlot as Slot, pyqtProperty as Property)
     from PyQt5.QtWidgets import (QGroupBox, QVBoxLayout, QHBoxLayout, QLabel, QSizePolicy,
                                  QCheckBox, QComboBox, QSpinBox, QDoubleSpinBox,
-                                 QSlider, QWidget, QStyleFactory)
+                                 QSlider, QWidget, QStyleFactory, QPushButton)
 
 G = 9.80665
 KPA_PER_PSI = 6.894757
@@ -84,7 +103,7 @@ class Course(object):
         self.lat0, self.lon0 = sf
         self.kx = 111320.0 * math.cos(math.radians(self.lat0))   # m per deg lon
         self.ky = 110540.0                                        # m per deg lat
-        pts = [(0.0, 0.0)] + [self._xy(p) for p in splits]
+        pts = _round_hairpins([(0.0, 0.0)] + [self._xy(p) for p in splits])
         # Closed centripetal Catmull-Rom: passes exactly through every point
         # (so every gate fires) with no overshoot loops between uneven ones.
         n = len(pts)
@@ -121,6 +140,35 @@ class Course(object):
         x0, y0 = self.point(s - 2.0)
         x1, y1 = self.point(s + 2.0)
         return (math.degrees(math.atan2(x1 - x0, y1 - y0)) + 360.0) % 360.0
+
+
+def _round_hairpins(pts, radius=25.0):
+    """Where the course turns sharper than 100 degrees at a point (a hairpin),
+    add a shape point either side of it, so the path goes round a hairpin of
+    about `radius` m - still exactly through the point - instead of a cusp
+    (which made impossible heading changes and g-forces)."""
+    out, n = [], len(pts)
+    for i in range(n):
+        (x0, y0), (x1, y1), (x2, y2) = pts[i - 1], pts[i], pts[(i + 1) % n]
+        la, lb = math.hypot(x1 - x0, y1 - y0), math.hypot(x2 - x1, y2 - y1)
+        if la < 1e-6 or lb < 1e-6:
+            out.append(pts[i])
+            continue
+        a = ((x1 - x0) / la, (y1 - y0) / la)          # direction in (east, north)
+        b = ((x2 - x1) / lb, (y2 - y1) / lb)
+        turn = math.degrees(math.atan2(b[0], b[1]) - math.atan2(a[0], a[1]))
+        turn = (turn + 540.0) % 360.0 - 180.0         # + = right
+        r = min(radius, la / 3.0, lb / 3.0)
+        if abs(turn) <= 100 or r < 3:
+            out.append(pts[i])
+            continue
+        cx, cy = x1 - a[0] * r, y1 - a[1] * r          # centre: behind the apex point
+        if turn > 0:                                   # right: round the centre clockwise
+            e, x = (-a[1], a[0]), (-b[1], b[0])        # left normals
+        else:
+            e, x = (a[1], -a[0]), (b[1], -b[0])        # right normals
+        out += [(cx + e[0] * r, cy + e[1] * r), pts[i], (cx + x[0] * r, cy + x[1] * r)]
+    return out
 
 
 def _catmull(p0, p1, p2, p3, t, alpha=0.5):
@@ -170,6 +218,11 @@ class RaceBoxSim(QObject):
         self.sats = 16
         self.course = Course(*COURSES[0])
         self.packets = 0
+        self.driver = None               # lap_driver.LapDriver, or None: follow the Speed slider
+        self.driver_style = None
+        self.experience = 0.5            # lap driver: 0 novice .. 1 pro
+        self.focus = None                # lap driver habits: None (any), "rare" or one habit
+        self.on_drive = None             # host callback(speed_kmh, pedal) while a lap driver drives
         self._reset_motion()
         self._timer = QTimer(self)
         self._timer.setTimerType(Qt.PreciseTimer)
@@ -186,6 +239,9 @@ class RaceBoxSim(QObject):
         self._yaw = 0.0
         self._hdg = self.course.heading(self.s)
         self._last_itow = -1
+        self._prev_xy = None
+        if getattr(self, "driver_style", None):
+            self.set_driver(self.driver_style)
 
     # -- QML API (same names as the firmware) --------------------------------
     def _get_data(self):
@@ -228,6 +284,48 @@ class RaceBoxSim(QObject):
         self.hz = max(1, int(hz))
         self._timer.setInterval(int(round(1000.0 / self.hz)))
 
+    def set_driver(self, style):
+        """None: the car follows the Speed slider / Demo. "clean" / "mixed" /
+        "messy": a lap driver drives it (from 30 m before the line, stopped)."""
+        self.driver_style = style or None
+        if self.driver_style:
+            if self.driver_style in lap_driver.STYLE_EXP:          # (old names: clean / mixed / messy)
+                self.experience = lap_driver.STYLE_EXP[self.driver_style]
+            self.driver = lap_driver.LapDriver(self.course, self.driver_style,
+                                               experience=self.experience, focus=self.focus,
+                                               log=lambda t: (sys.stdout.write("[drive] %s\n" % t),
+                                                              sys.stdout.flush()))
+            self.driver.place(self.s)
+            self.driver.v = self._v
+        else:
+            self.driver = None
+
+    def set_experience(self, exp, focus=None):
+        """The lap driver's level (0 novice .. 1 pro) and habit focus (None, "rare"
+        or one habit); a driver on the road changes from its next lap."""
+        self.experience, self.focus = exp, focus
+        if self.driver:
+            self.driver.set_experience(exp, focus)
+
+    def hear(self, text):
+        """A sentence the phone spoke (webcontrol.say): a lap driver takes coaching."""
+        if self.driver:
+            self.driver.hear(text)
+
+    def driving(self):
+        """True while a lap driver is moving the car (GPS on and streaming)."""
+        return bool(self.driver and self._connected)
+
+    def _xy(self, s):
+        """Position at s, on the driver's line (offset from the centre line)."""
+        x, y = self.course.point(s)
+        if self.driver:
+            o = self.driver.at(s)[1]
+            h = math.radians(self.course.heading(s))
+            x -= o * math.cos(h)             # + offset = left of the direction of travel
+            y += o * math.sin(h)
+        return x, y
+
     def set_course(self, idx):
         self.course = Course(*COURSES[idx])
         self._reset_motion()
@@ -238,8 +336,21 @@ class RaceBoxSim(QObject):
         if not self._connected:
             return "On, waiting for the dash to connect" if not self._wanted else "Connecting…"
         v = self._v * 3.6
-        return "Streaming %d Hz · lap %.2f km · %.0f%% round · %d km/h" % (
+        txt = "Streaming %d Hz · lap %.2f km · %.0f%% round · %d km/h" % (
             self.hz, self.course.length / 1000.0, 100.0 * self.s / self.course.length, round(v))
+        if self.driver:
+            d = self.driver
+            txt += "\n%s driver%s" % (d.style, ", " + d.focus_name() + " habits" if d.focus else "")
+            txt += "\nLap %d · %s · %s" % (d.lap, {"brake": "braking", "off": "off throttle",
+                                                  "on": "on throttle"}[d.pedal],
+                                          " ".join("%s %d" % (c.name, round(c.v_lim * 3.6))
+                                                   for c in d.corners) + " km/h grip")
+            if d.habits:
+                txt += "\nHabits: " + ", ".join("%s %s" % (k, h["kind"].replace("_", " "))
+                                               for k, h in sorted(d.habits.items()))
+            if d.last_report:
+                txt += "\n" + d.last_report
+        return txt
 
     # -- internals -------------------------------------------------------------
     def _link_up(self):
@@ -262,16 +373,35 @@ class RaceBoxSim(QObject):
     def _tick(self):
         now = time.monotonic()
         dt = (now - self._last_t) if self._last_t is not None else 1.0 / self.hz
-        dt = min(max(dt, 0.001), 0.5)
+        # A late tick (the window in the background: macOS slows its timers) still
+        # covers all the time that passed, so the car keeps real pace and lap times
+        # stay true (the GPS just has a gap, like a dropout). Over 5 s: a pause.
+        dt = min(max(dt, 0.001), 5.0)
         self._last_t = now
-        try:
-            v = max(0.0, float(self._speed_kmh())) / 3.6
-        except Exception:
-            v = 0.0
-        self.s = (self.s + v * dt) % self.course.length
-        x, y = self.course.point(self.s)
+        if self.driver:
+            steps = max(1, int(math.ceil(dt / 0.05)))
+            for _ in range(steps):
+                v, _off, pedal = self.driver.step(dt / steps)
+            self.s = self.driver.s           # (v: the car's real speed on its own line, as a GPS sees it)
+            # heading = the direction the car actually moved, as a GPS reports it
+            x1, y1 = self._xy(self.s)
+            x0, y0 = self._prev_xy or self._xy(self.s - 2.0)
+            if math.hypot(x1 - x0, y1 - y0) > 0.05:
+                hdg = (math.degrees(math.atan2(x1 - x0, y1 - y0)) + 360.0) % 360.0
+            else:
+                hdg = self._hdg
+            self._prev_xy = (x1, y1)
+            if self.on_drive:
+                self.on_drive(v * 3.6, pedal)
+        else:
+            try:
+                v = max(0.0, float(self._speed_kmh())) / 3.6
+            except Exception:
+                v = 0.0
+            self.s = (self.s + v * dt) % self.course.length
+            hdg = self.course.heading(self.s)
+        x, y = self._xy(self.s)
         lat, lon = self.course.latlon(x, y)
-        hdg = self.course.heading(self.s)
         # smoothed longitudinal acceleration and yaw rate -> g-forces
         k = min(1.0, dt / 0.25)
         self._acc += ((v - self._v) / dt - self._acc) * k
@@ -487,6 +617,142 @@ class TpmsSim(QObject):
 
 
 # ---------------------------------------------------------------------------
+#  Phone sound (webcontrol)
+# ---------------------------------------------------------------------------
+class WebControlSim(QObject):
+    """The firmware's webcontrol object (6.15 sound test 5): say() / beep() play
+    on phones listening on the IC7's web page. Here they play on this computer.
+
+    Sentences are spoken in order, each after the one before; beeps play at
+    once, even over speech. soundBusy is true until the last say() / beep() has
+    finished; then soundFinished(reported) comes, once. reported = true when the
+    phone said it finished; false when it didn't answer in time, about 3 s after
+    the sound should have ended (so a screen never waits forever). A newer call
+    replaces the wait for an older one.
+
+    The panel's "Phones listening" count is soundPhones (0 = nobody: say/beep
+    return false, nothing plays). Untick "Phone answers" for a phone that is
+    out of range or locked: nothing plays, and soundFinished(false) comes late.
+    Assumed (as the firmware note says it never waits forever): with no phone
+    listening, soundFinished(false) still comes, the same 3 s late."""
+    soundPhonesChanged = Signal()
+    soundBusyChanged = Signal()
+    soundFinished = Signal(bool, arguments=["reported"])
+    MAX_SAY = 200
+    NO_ANSWER_S = 3.0                   # firmware: ~3 s after the sound should end
+
+    def __init__(self, parent=None, player=None):
+        super(WebControlSim, self).__init__(parent)
+        self.player = player or os_sound.OsSound()
+        self._phones = 1
+        self.answers = True             # False: phone out of range / locked
+        self._busy = False
+        self._speech_end = 0.0          # when the queued speech should be over
+        self._wait = None               # (is_done() or None, deadline) for the last call
+        self.last = ""                  # last call, for the panel
+        self.calls = 0
+        self.listeners = []             # callables(text): who hears what the phone says
+        self._poll = QTimer(self)
+        self._poll.setInterval(50)
+        self._poll.timeout.connect(self._check)
+
+    # -- properties ----------------------------------------------------------
+    def set_phones(self, n):
+        n = max(0, int(n))
+        if n != self._phones:
+            self._phones = n
+            self.soundPhonesChanged.emit()
+
+    def set_answers(self, on):
+        self.answers = bool(on)
+
+    def _get_phones(self):
+        return self._phones
+    soundPhones = Property(int, _get_phones, notify=soundPhonesChanged)
+
+    def _get_busy(self):
+        return self._busy
+    soundBusy = Property(bool, _get_busy, notify=soundBusyChanged)
+
+    def _set_busy(self, on):
+        if on != self._busy:
+            self._busy = on
+            self.soundBusyChanged.emit()
+
+    # -- calls ---------------------------------------------------------------
+    def _log(self, what, plays):
+        self.calls += 1
+        note = "" if plays else ("   (no phone listening)" if not self._phones
+                                 else "   (phone not answering)")
+        self.last = what + note
+        sys.stdout.write("[sound] %s\n" % self.last)
+        sys.stdout.flush()
+
+    def _expect(self, is_done, ends_at, speech=False):
+        """Wait for this call (replacing any older wait)."""
+        self._wait = (is_done, ends_at + self.NO_ANSWER_S, speech)
+        self._set_busy(True)
+        self._poll.start()
+
+    def _check(self):
+        if not self._wait:
+            self._poll.stop()
+            return
+        is_done, deadline, speech = self._wait
+        reported = bool(is_done and is_done())
+        if reported and speech:
+            # spoken in order, so all speech is over: drop the estimate
+            self._speech_end = min(self._speech_end, time.time())
+        if reported or time.time() >= deadline:
+            self._wait = None
+            self._poll.stop()
+            self._set_busy(False)
+            self.soundFinished.emit(reported)
+
+    @Slot(str, result=bool)
+    def say(self, text):
+        text = ("" if text is None else str(text)).strip()[:self.MAX_SAY]
+        listening = self._phones > 0
+        plays = listening and self.answers
+        self._log('say "%s"' % text, plays)
+        now = time.time()
+        self._speech_end = max(now, self._speech_end) + os_sound.speech_seconds(text)
+        job = self.player.say(text) if (plays and text) else None
+        if plays and text:
+            for f in self.listeners:     # e.g. the GPS's lap driver, taking coaching
+                try:
+                    f(text)
+                except Exception as e:
+                    sys.stderr.write("[sound] listener failed: %s\n" % e)
+        self._expect(job.done.is_set if job else None, self._speech_end, speech=True)
+        return listening
+
+    @Slot(int, int, int, result=bool)
+    def beep(self, pitch, ms, times):
+        pitch = min(max(int(pitch), 50), 8000)
+        ms = min(max(int(ms), 10), 3000)
+        times = min(max(int(times), 1), 10)
+        listening = self._phones > 0
+        plays = listening and self.answers
+        self._log("beep %d Hz, %d ms, x%d" % (pitch, ms, times), plays)
+        end = time.time() + os_sound.beep_seconds(ms, times)
+        played = plays and self.player.beep(pitch, ms, times)
+        self._expect((lambda: time.time() >= end) if played else None, end)
+        return listening
+
+    def status_text(self):
+        voice = self.player.voice or "none found (install espeak-ng)"
+        lines = ["Voice: %s" % voice]
+        if self.player.speaking:
+            q = self.player.queued
+            lines.append("Speaking: " + self.player.speaking + ("   (+%d waiting)" % q if q else ""))
+        if self.last:
+            lines.append("Last: " + self.last)
+        lines.append("soundBusy: %s" % ("true" if self._busy else "false"))
+        return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
 #  Control-panel groups
 # ---------------------------------------------------------------------------
 def _muted(text=""):
@@ -563,6 +829,57 @@ def gps_group(sim, on_enable=None):
     v.addLayout(_row(QLabel("Course"), course))
     course.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
 
+    drv = _combo(["Speed slider / Demo", "Lap driver"], 10)
+    drv.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+    drv.setToolTip("Who drives the simulated car round the course:\n"
+                   "  Speed slider / Demo - it follows the dash's speed\n"
+                   "  Lap driver - like a person on a track day: consistent, with a\n"
+                   "  habit in some corners that lasts a few laps (brakes early, turns\n"
+                   "  in early, coasts, ...), and it takes coaching: a tip the dash\n"
+                   "  says on the phone (\"Turn 3, brake later\") is applied to the\n"
+                   "  corner ahead. It also drives the dash's speed, rpm and gear.\n"
+                   "  Set how good it is (Experience) and which habits it gets (Habits).\n"
+                   "  Each corner it drives is printed to the console as a [drive] line.")
+    v.addLayout(_row(QLabel("Driver"), drv))
+
+    exp = _slider(0, 100, int(round(sim.experience * 100)))
+    exp_lbl = QLabel(lap_driver.level_name(sim.experience)); exp_lbl.setFixedWidth(78)
+    exp.setToolTip("The lap driver's experience, Novice .. Pro:\n"
+                   "  Pro - consistent, no habits (sets a best lap; a coach stays quiet)\n"
+                   "  Intermediate - a habit in 1-2 corners at a time, usually fixed when coached\n"
+                   "  Novice - habits in up to 5 corners, often not fixed or overdone when\n"
+                   "  coached, the odd one-off mistake; less consistent from lap to lap\n"
+                   "Changes from the next lap.")
+    v.addLayout(_row(QLabel("Experience"), exp, exp_lbl))
+    focus_items = [("Any", None), ("Rare tips", "rare"), ("Brake early", "brake_early"),
+                   ("Brake late", "brake_late"), ("Slow apex", "slow_apex"), ("Approach line", "line"),
+                   ("Turn in early", "early_turnin"), ("Turn in late", "late_turnin"),
+                   ("Coasting", "coasting"), ("Late on power", "late_power"),
+                   ("Lift (flat corner)", "lift"), ("Brake scatter", "scatter")]
+    hab = _combo([t for t, _ in focus_items], 10)
+    hab.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+    hab.setToolTip("Which habits the lap driver gets:\n"
+                   "  Any - all kinds\n"
+                   "  Rare tips - the ones behind a coach's rarest prompts: approach line\n"
+                   "  (\"approach further left\"), turn-in (\"turn in later\"), coasting, a lift\n"
+                   "  One habit - only that one, in every corner that can show it, to hear its\n"
+                   "  prompt on purpose (habits come quickly, at any experience)\n"
+                   "Line and turn-in habits only go in corners a coach can read them in\n"
+                   "(not hairpins); a lift only in a corner taken without braking.")
+    v.addLayout(_row(QLabel("Habits"), hab))
+
+    def opts(*_):
+        e = exp.value() / 100.0
+        exp_lbl.setText(lap_driver.level_name(e))
+        sim.set_experience(e, focus_items[hab.currentIndex()][1])
+    exp.valueChanged.connect(opts)
+    hab.currentIndexChanged.connect(opts)
+
+    def drv_changed(i):
+        sim.set_driver("lap" if i else None)
+        exp.setEnabled(bool(i)); hab.setEnabled(bool(i))
+    exp.setEnabled(False); hab.setEnabled(False)
+
     fix = _combo(["3D fix", "2D fix", "No fix"], 5)
     sats = QSpinBox(); sats.setRange(0, 40); sats.setValue(sim.sats)
     v.addLayout(_row(QLabel("Fix"), fix, 1, QLabel("Sats"), sats))
@@ -577,6 +894,7 @@ def gps_group(sim, on_enable=None):
     en.toggled.connect(toggled)
     hz.valueChanged.connect(sim.set_hz)
     course.currentIndexChanged.connect(sim.set_course)
+    drv.currentIndexChanged.connect(drv_changed)
     fix.currentIndexChanged.connect(lambda i: setattr(sim, "fix", (3, 2, 0)[i]))
     sats.valueChanged.connect(lambda n: setattr(sim, "sats", n))
     t = QTimer(box)
@@ -653,4 +971,36 @@ def tpms_group(sim):
     lows[0].valueChanged.connect(lambda x: sim.set_low(0, x))
     lows[1].valueChanged.connect(lambda x: sim.set_low(1, x))
     pair.currentIndexChanged.connect(lambda i: sim.set_pairing(i - 1))
+    return box
+
+
+def sound_group(sim):
+    box = QGroupBox("Phone sound  (\u2192 webcontrol)")
+    v = _vbox(box)
+    phones = QSpinBox(); phones.setRange(0, 5); phones.setValue(sim.soundPhones)
+    phones.setToolTip("Phones on the IC7's Wi-Fi with the web page open and sound on\n"
+                      "(webcontrol.soundPhones). 0 = nobody listening: say() and beep()\n"
+                      "return false and nothing plays. Here, this computer plays it.")
+    test = QPushButton("Test")
+    test.setToolTip("What the phone plays when you tap its speaker button:\n"
+                    "two beeps, then \"Sound on\"")
+
+    def do_test():
+        sim.beep(880, 150, 2)
+        sim.say("Sound on")
+    test.clicked.connect(do_test)
+    v.addLayout(_row(QLabel("Phones listening"), phones, 1, test))
+    ans = QCheckBox("Phone answers"); ans.setChecked(True)
+    ans.setToolTip("Untick for a phone that is out of range, locked or has its page\n"
+                   "closed: nothing plays, and soundFinished(reported = false)\n"
+                   "comes about 3 s after the sound should have ended")
+    ans.toggled.connect(sim.set_answers)
+    v.addWidget(ans)
+    status = _muted(sim.status_text())
+    v.addWidget(status)
+    phones.valueChanged.connect(sim.set_phones)
+    t = QTimer(box)
+    t.timeout.connect(lambda: status.setText(sim.status_text()))
+    t.start(300)
+    box.phones_box = phones              # (tests / host access)
     return box
