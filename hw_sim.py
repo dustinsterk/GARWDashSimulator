@@ -41,6 +41,15 @@ Exposes the same QML objects the IC7 firmware does, so a dash that uses them
                                  the phone didn't answer: ~3 s late)
       Here the computer speaks (its own OS voice) and beeps instead. Sentences
       play in order, each after the one before; beeps play at once.
+      setLaptimerButtons(json[, root])  the LAPTIMER page on the phone (6.15 beta 5):
+                                 {open, buttons: [{id, label, value, confirm}]} or a
+                                 plain list; "" = no page; returns false (and keeps
+                                 the old list) for a wrong one; with root, the
+                                 buttons go when that object goes
+      laptimerButton(buttonId)   signal: a button on that page was tapped
+      The "Phone LAPTIMER page" panel draws it: LAPTIMER opens it (open: true opens
+      it by itself when the buttons appear), CLOSE closes it; a tap sends
+      laptimerButton(buttonId) (confirm buttons need a second tap within 3 s).
 
 The panel builders gps_group() / tpms_group() / sound_group() return ready-made QGroupBoxes
 for the simulator's control panel. They start hidden, with the objects not
@@ -49,6 +58,7 @@ Simulate GPS switched on and paired); the same again hides them. Works with PySi
 it uses whichever binding the host simulator already imported.
 """
 import bisect
+import json
 import math
 import os
 import re
@@ -62,13 +72,13 @@ if "PySide6.QtCore" in sys.modules:
     from PySide6.QtCore import Qt, QObject, QTimer, Signal, Slot, Property
     from PySide6.QtWidgets import (QGroupBox, QVBoxLayout, QHBoxLayout, QLabel, QSizePolicy,
                                    QCheckBox, QComboBox, QSpinBox, QDoubleSpinBox,
-                                   QSlider, QWidget, QStyleFactory, QPushButton)
+                                   QSlider, QWidget, QStyleFactory, QPushButton, QGridLayout)
 else:
     from PyQt5.QtCore import (Qt, QObject, QTimer, pyqtSignal as Signal,
                               pyqtSlot as Slot, pyqtProperty as Property)
     from PyQt5.QtWidgets import (QGroupBox, QVBoxLayout, QHBoxLayout, QLabel, QSizePolicy,
                                  QCheckBox, QComboBox, QSpinBox, QDoubleSpinBox,
-                                 QSlider, QWidget, QStyleFactory, QPushButton)
+                                 QSlider, QWidget, QStyleFactory, QPushButton, QGridLayout)
 
 G = 9.80665
 KPA_PER_PSI = 6.894757
@@ -638,6 +648,8 @@ class WebControlSim(QObject):
     soundPhonesChanged = Signal()
     soundBusyChanged = Signal()
     soundFinished = Signal(bool, arguments=["reported"])
+    laptimerButton = Signal(str, arguments=["buttonId"])   # a LAPTIMER page button was tapped
+    buttonsChanged = Signal()                        # (for the panel)
     MAX_SAY = 200
     NO_ANSWER_S = 3.0                   # firmware: ~3 s after the sound should end
 
@@ -652,6 +664,10 @@ class WebControlSim(QObject):
         self.last = ""                  # last call, for the panel
         self.calls = 0
         self.listeners = []             # callables(text): who hears what the phone says
+        self.lt_buttons = []            # the LAPTIMER page: [{id, label, value, confirm}]
+        self.lt_open = False            # the page is open on the phone
+        self.lt_note = ""               # a problem with the last list, or the last tap
+        self._lt_owner = None           # (root passed with the list: the buttons go with it)
         self._poll = QTimer(self)
         self._poll.setInterval(50)
         self._poll.timeout.connect(self._check)
@@ -739,6 +755,106 @@ class WebControlSim(QObject):
         played = plays and self.player.beep(pitch, ms, times)
         self._expect((lambda: time.time() >= end) if played else None, end)
         return listening
+
+    # -- the LAPTIMER page (6.15 beta 5) ------------------------------------------
+    LT_ID = re.compile(r"^[A-Za-z0-9_.\-]{1,40}$")
+    LT_MAX = 24
+
+    def _lt_parse(self, text):
+        """(buttons, open) from the dash's JSON, or raise ValueError(why)."""
+        data = json.loads(text)
+        opened = False
+        if isinstance(data, dict):
+            opened = bool(data.get("open", False))
+            data = data.get("buttons")
+        if not isinstance(data, list):
+            raise ValueError("not {open, buttons: [...]} or a list")
+        if len(data) > self.LT_MAX:
+            raise ValueError("%d buttons (up to %d)" % (len(data), self.LT_MAX))
+        out, seen = [], set()
+        for n, b in enumerate(data, 1):
+            if not isinstance(b, dict):
+                raise ValueError("button %d isn't {id, label, ...}" % n)
+            bid = b.get("id")
+            if not isinstance(bid, str) or not self.LT_ID.match(bid):
+                raise ValueError("button %d: id %r (letters, digits, _ . - up to 40)" % (n, bid))
+            if bid in seen:
+                raise ValueError("id %r twice" % bid)
+            seen.add(bid)
+            label, value = b.get("label", bid), b.get("value", "")
+            if isinstance(value, bool) or (value is not None and not isinstance(value, (str, int, float))):
+                raise ValueError("button %r: value must be text or a number" % bid)
+            label = str(label)
+            if value is None:
+                value = ""
+            elif not isinstance(value, str):     # a number is shown as it is
+                value = str(int(value)) if float(value).is_integer() else repr(value)
+            if len(label) > 40:
+                raise ValueError("button %r: label over 40 letters" % bid)
+            if len(value) > 60:
+                raise ValueError("button %r: value over 60 letters" % bid)
+            out.append(dict(id=bid, label=label, value=value, confirm=bool(b.get("confirm", False))))
+        return out, opened
+
+    @Slot(str, result=bool)
+    @Slot(str, QObject, result=bool)
+    def setLaptimerButtons(self, text, root=None):
+        """The dash's buttons for the phone's LAPTIMER page (see the class notes).
+        Returns false for a wrong list, which is refused: the old one stays."""
+        text = (text or "").strip()
+        if not text:
+            self._lt_set([], False, "")
+            return True
+        try:
+            buttons, opened = self._lt_parse(text)
+        except Exception as e:
+            self.lt_note = "Refused (the old list stays): %s" % e
+            sys.stdout.write("[laptimer page] %s\n" % self.lt_note)
+            sys.stdout.flush()
+            self.buttonsChanged.emit()
+            return False
+        if root is not None and root is not self._lt_owner:
+            self._lt_owner = root
+            try:
+                root.destroyed.connect(lambda *_a, r=root: self._lt_owner_gone(r))
+            except Exception:
+                pass
+        self._lt_set(buttons, opened, "")
+        return True
+
+    def _lt_set(self, buttons, opened, note):
+        if buttons and not self.lt_buttons:
+            self.lt_open = opened                # (open only acts when the buttons appear)
+        if not buttons:
+            self.lt_open = False
+            self._lt_owner = None
+        self.lt_buttons, self.lt_note = buttons, note
+        self.buttonsChanged.emit()
+
+    def _lt_owner_gone(self, root):
+        if root is self._lt_owner:
+            self._lt_set([], False, "")
+
+    def set_open(self, on):
+        """The phone's LAPTIMER button (open) / CLOSE."""
+        self.lt_open = bool(on) and bool(self.lt_buttons)
+        self.buttonsChanged.emit()
+
+    def clear_buttons(self):
+        """The screen changed (the IC7 app clears the list itself then)."""
+        if self.lt_buttons or self.lt_note:
+            self._lt_set([], False, "")
+
+    def press(self, bid):
+        """A tap on the phone page (after its confirm, if it has one). An id that
+        isn't in the current list is ignored."""
+        if bid not in [b["id"] for b in self.lt_buttons]:
+            return False
+        sys.stdout.write("[laptimer page] tap: %s\n" % bid)
+        sys.stdout.flush()
+        self.lt_note = "Sent: %s" % bid
+        self.laptimerButton.emit(bid)
+        return True
 
     def status_text(self):
         voice = self.player.voice or "none found (install espeak-ng)"
@@ -1003,4 +1119,110 @@ def sound_group(sim):
     t.timeout.connect(lambda: status.setText(sim.status_text()))
     t.start(300)
     box.phones_box = phones              # (tests / host access)
+    return box
+
+
+def laptimer_group(sim):
+    """The phone web page's LAPTIMER page (6.15 beta 5): while the dash has sent
+    buttons, a LAPTIMER button opens a page of big buttons, two per row - the
+    label large, its value under it; CLOSE goes back. A tap sends
+    webcontrol.laptimerButton(buttonId) to the dash; a button with confirm: true
+    asks "TAP AGAIN TO CONFIRM" first (for 3 s)."""
+    box = QGroupBox("Phone LAPTIMER page  (\u2192 webcontrol)")
+    v = _vbox(box)
+    v.addWidget(_muted("For a passenger or the pits, not for the driver while moving."))
+    opener = QPushButton("LAPTIMER")
+    opener.setMinimumHeight(34)
+    opener.setStyleSheet("font-weight:bold;")
+    opener.setToolTip("The LAPTIMER button in the phone page's top bar (while the dash has sent buttons)")
+    opener.clicked.connect(lambda: sim.set_open(True))
+    v.addWidget(opener)
+    grid_host = QWidget()
+    grid = QGridLayout(grid_host)
+    grid.setContentsMargins(0, 2, 0, 2)
+    grid.setSpacing(6)
+    v.addWidget(grid_host)
+    closer = QPushButton("CLOSE")
+    closer.clicked.connect(lambda: sim.set_open(False))
+    v.addWidget(closer)
+    status = _muted("")
+    v.addWidget(status)
+    armed = {}                               # id -> QTimer while "TAP AGAIN TO CONFIRM" shows
+    widgets = {}
+
+    def face(btn, b, confirming):
+        btn._title.setText("TAP AGAIN TO CONFIRM" if confirming else b["label"])
+        btn._value.setText(b["label"] if confirming else (b["value"] or " "))
+        btn.setStyleSheet("QPushButton { background:#5a2a12; }" if confirming else "")
+
+    def tap(b):
+        btn = widgets.get(b["id"])
+        if b["confirm"] and b["id"] not in armed:
+            t = QTimer(box)
+            t.setSingleShot(True)
+
+            def disarm(bid=b["id"]):
+                armed.pop(bid, None)
+                if bid in widgets:
+                    face(widgets[bid], widgets[bid]._b, False)
+            t.timeout.connect(disarm)
+            t.start(3000)
+            armed[b["id"]] = t
+            face(btn, b, True)
+            return
+        t = armed.pop(b["id"], None)
+        if t:
+            t.stop()
+        if btn:
+            face(btn, b, False)
+        sim.press(b["id"])
+        status.setText(sim.lt_note)
+
+    def rebuild():
+        ids = [b["id"] for b in sim.lt_buttons]
+        for k in list(armed):                # (a confirm in progress survives a value update)
+            if k not in ids:
+                armed.pop(k).stop()
+        widgets.clear()
+        while grid.count():
+            w = grid.takeAt(0).widget()
+            if w:
+                w.deleteLater()
+        for i, b in enumerate(sim.lt_buttons):
+            btn = QPushButton()
+            btn.setMinimumHeight(50)
+            btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            lay = QVBoxLayout(btn)
+            lay.setContentsMargins(8, 4, 8, 4)
+            lay.setSpacing(0)
+            title, value = QLabel(), QLabel()
+            title.setStyleSheet("font-weight:bold;font-size:13px;")
+            value.setStyleSheet("color:#8a93a3;font-size:11px;")
+            for lab in (title, value):
+                lab.setAttribute(Qt.WA_TransparentForMouseEvents)
+                lab.setAlignment(Qt.AlignCenter)
+                lab.setWordWrap(True)
+                lay.addWidget(lab)
+            btn._title, btn._value, btn._b = title, value, b
+            face(btn, b, b["id"] in armed)
+            btn.setToolTip("id: %s%s" % (b["id"], "  (asks to confirm)" if b["confirm"] else ""))
+            btn.clicked.connect(lambda _=False, b=b: tap(b))
+            widgets[b["id"]] = btn
+            grid.addWidget(btn, i // 2, i % 2)
+        have = bool(sim.lt_buttons)
+        opener.setVisible(have and not sim.lt_open)
+        grid_host.setVisible(have and sim.lt_open)
+        closer.setVisible(have and sim.lt_open)
+        if sim.lt_note and not sim.lt_note.startswith("Sent"):
+            status.setText(sim.lt_note)
+        elif not have:
+            status.setText("No LAPTIMER button: the dash hasn't sent buttons "
+                           "(webcontrol.setLaptimerButtons).")
+        elif not sim.lt_open:
+            status.setText("%d buttons from the dash - LAPTIMER opens them" % len(sim.lt_buttons))
+        else:
+            status.setText(sim.lt_note or "%d buttons from the dash" % len(sim.lt_buttons))
+    sim.buttonsChanged.connect(rebuild)
+    rebuild()
+    box.grid, box.opener, box.closer = grid, opener, closer     # (tests)
     return box

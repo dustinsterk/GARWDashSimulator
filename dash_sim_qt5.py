@@ -919,6 +919,7 @@ class MainWindow(QMainWindow):
         FileIO.dash_dir = meta["dir"]
         FileIO.config_dir = PATHS.configs
         url = QUrl.fromLocalFile(meta["entry_path"])
+        self.webctl.clear_buttons()       # (the IC7 app clears the LAPTIMER page when the screen changes)
         if self.stage is not None:
             self.stage.setProperty("dashSource", url)
         if getattr(self, "hot", None) is not None:
@@ -1043,6 +1044,7 @@ class MainWindow(QMainWindow):
         url = QUrl.fromLocalFile(self.dashes[idx]["entry_path"])
         del _RECENT_QML_MSGS[:]          # collect only this reload's errors
         # 1) unload the running dash so nothing references its compiled QML ...
+        self.webctl.clear_buttons()
         self.stage.setProperty("dashSource", QUrl())
         # 2) ... let the event loop actually delete it, then drop the stale
         #    compiled types (incl. child components) and load fresh from disk.
@@ -1381,10 +1383,11 @@ class MainWindow(QMainWindow):
         v.addWidget(g_od)
         self.analog_rows += [self.odo, self.trip]
 
-        # --- simulated hardware: GPS (RaceBox), TPMS and phone sound ---
+        # --- simulated hardware: GPS (RaceBox), TPMS, phone sound and the LAPTIMER page ---
         self.hw_boxes = [hw_sim.gps_group(self.gps, on_enable=self._pair_gps),
                          hw_sim.tpms_group(self.tpms),
-                         hw_sim.sound_group(self.webctl)]
+                         hw_sim.sound_group(self.webctl),
+                         hw_sim.laptimer_group(self.webctl)]
         for b in self.hw_boxes:
             b.setVisible(False)
             v.addWidget(b)
