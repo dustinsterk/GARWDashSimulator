@@ -73,7 +73,9 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 import hot_reload    # noqa: E402  (needs the Qt binding imported above)
 import hw_sim        # noqa: E402  simulated GPS (RaceBox) + TPMS hardware
+import wheel_slip    # noqa: E402  wheelspin / lock-up buttons (GPS panel)
 import app_paths     # noqa: E402
+import service_sim   # noqa: E402  GARW Genie's service list (/opt/IC7/service.txt)
 # Folder layout: next to this script when run from source; for packaged apps
 # an editable dashes/ beside the app, else Documents/GARW Dash Simulator/.
 PATHS = app_paths.resolve(HERE)
@@ -197,7 +199,11 @@ class DashData(QObject):
         if sig is not None:
             sig.emit()
 
+    slip = None                            # wheel_slip.WheelSlip, set by the window
+
     def set(self, key, value):
+        if key == "speeddata" and self.slip is not None:
+            value = self.slip.wheel_speed(value)
         if self._v.get(key) != value:
             self._v[key] = value
             self._notify(key)
@@ -312,6 +318,9 @@ def _note_library_miss(msg):
 #  screen_configs/lfa_config.txt. On first read, if no file exists there yet, a
 #  default shipped next to the dash with the same name is used (seed).
 # ---------------------------------------------------------------------------
+IC7_FOLDER = "IC7"   # the unit's /opt/IC7/ (files directly in it, e.g. service.txt)
+
+
 class FileIO(QObject):
     error = Signal(str, arguments=["msg"])
     sourceChanged = Signal(str, arguments=["source"])
@@ -366,10 +375,22 @@ class FileIO(QObject):
             s = QUrl(s).toLocalFile()
         return [p for p in s.replace("\\", "/").split("/") if p and p not in (".", "..")]
 
+    def _ic7_file(self):
+        # a file directly in the unit's /opt/IC7/ (GARW Genie's service.txt) ->
+        # IC7/<name> beside screen_configs/; else None
+        parts = self._src_parts()
+        if len(parts) == 3 and parts[0] == "opt" and parts[1] == "IC7":
+            root = os.path.dirname(os.path.normpath(FileIO.config_dir or "."))
+            return os.path.join(root, IC7_FOLDER, parts[2])
+        return None
+
     def _sandbox_path(self):
         # /opt/IC7/<data folder>/... (e.g. laptimerdata) -> a folder of the same
-        # name beside screen_configs/, keeping sub-folders; everything else ->
-        # screen_configs/
+        # name beside screen_configs/, keeping sub-folders; /opt/IC7/<file> ->
+        # IC7/<file>; everything else -> screen_configs/
+        ic7 = self._ic7_file()
+        if ic7:
+            return ic7
         parts = self._src_parts()
         for d in app_paths.DATA_DIRS:
             if d in parts[:-1]:
@@ -378,6 +399,8 @@ class FileIO(QObject):
         return os.path.join(FileIO.config_dir, self._rel(self._source))
 
     def _seed_path(self):
+        if self._ic7_file():
+            return None                       # the unit's own files: no default from the dash
         # a file in dashes/ by its real path (a dash using simLibraryUrl), read-only
         p = self._source[7:] if self._source.startswith("file://") else self._source
         if re.match(r"^/[A-Za-z]:[/\\]", p):            # /C:/... -> C:/... (Windows)
@@ -409,13 +432,13 @@ class FileIO(QObject):
     def _load_text(self):
         for path in (self._sandbox_path(), self._seed_path()):
             try:
-                if os.path.isfile(path):
+                if path and os.path.isfile(path):
                     with open(path, "r", encoding="utf-8", errors="replace") as f:
                         return f.read()
             except Exception as e:
                 self.error.emit("FileIO read error: %s" % e)
-                return ""
-        return ""                              # no file yet -- normal first run
+                return None
+        return None                            # no file (yet): the unit can't open it
 
     # -- simple API ------------------------------------------------------
     @Slot(result=str)
@@ -423,7 +446,7 @@ class FileIO(QObject):
         if not self._source:
             self.error.emit("FileIO.read(): no source set")
             return ""
-        return self._load_text()
+        return self._load_text() or ""
 
     @Slot(str, result=bool)
     def write(self, data):
@@ -442,7 +465,8 @@ class FileIO(QObject):
 
     @Slot(result=bool)
     def exists(self):
-        return os.path.isfile(self._sandbox_path()) or os.path.isfile(self._seed_path())
+        seed = self._seed_path()
+        return os.path.isfile(self._sandbox_path()) or bool(seed and os.path.isfile(seed))
 
     @Slot(result=str)
     def readAll(self):                                   # common alias
@@ -487,26 +511,53 @@ class FileIO(QObject):
 
     @Slot()
     def openforreading(self):
-        """Load the file so readopenfile(n) can return line n."""
+        """Load the file so readopenfile(n) can return line n -- once (see below).
+        A missing file fires error("can't open ..."), as on the unit."""
+        self._close_fh()
         self._mode = "r"
-        self._rlines = self._load_text().split("\n")
+        self._used = False
+        text = self._load_text()
+        self._rlines = None if text is None else text.split("\n")
+        if text is None:
+            self.error.emit("can't open " + self._source)
 
     @Slot(int, result=str)
     @Slot(result=str)
     def readopenfile(self, index=0):
+        """Like the unit: ONE line per open. openforreading(); readopenfile(i) gives
+        line i; another readopenfile() before opening again gives "" (so does a
+        read without openforreading(), past the end, or of a file that can't open).
+        A dash that reads several lines from one open shows a note once."""
         if self._mode != "r":
-            self._rlines = self._load_text().split("\n")
-            self._mode = "r"
+            self._hint("readopenfile() without openforreading() returns \"\" on the IC7")
+            return ""
+        if getattr(self, "_used", False):
+            self._hint("only the first readopenfile() after openforreading() works on the IC7; "
+                       "open again before each line")
+            return ""
+        self._used = True
+        if self._rlines is None:
+            return ""
         try:
             return self._rlines[int(index)]
         except (IndexError, ValueError):
             return ""
+
+    _hinted = set()
+
+    def _hint(self, what):
+        key = (self._source, what)
+        if key not in FileIO._hinted:
+            FileIO._hinted.add(key)
+            sys.stderr.write("FileIO (%s): %s\n" % (self._source or "no source", what))
+            sys.stderr.flush()
 
     @Slot()
     def close(self):
         self._close_fh()
         self._mode = None
         self._rlines = []
+        self._used = False
 
 
 # ---------------------------------------------------------------------------
@@ -567,8 +618,9 @@ def _flat_slider_style():
 # ---------------------------------------------------------------------------
 class SliderRow(QWidget):
     def __init__(self, label, lo, hi, init, scale=1.0, unit="", fmt="{:.0f}",
-                 on_change=None):
+                 on_change=None, text=None):
         super().__init__()
+        self.text = text                 # optional: value -> the shown text
         self.scale = scale
         self.fmt = fmt
         self.unit = unit
@@ -612,6 +664,9 @@ class SliderRow(QWidget):
         self.slider.setMaximum(int(round(real_max / self.scale)))
 
     def _refresh(self):
+        if self.text:
+            self.value.setText(self.text(self.real_value()))
+            return
         txt = self.fmt.format(self.real_value())
         if self.unit:
             txt += " " + self.unit
@@ -685,7 +740,8 @@ class MainWindow(QMainWindow):
         # raceboxdata (Bluetooth RaceBox GPS) and tpms (tire pressures). The GPS
         # drives its course at the Speed slider / Demo speed.
         self.gps = hw_sim.RaceBoxSim(
-            lambda: self.data._v.get("speeddata", 0) or 0, self)
+            lambda: self.data.slip.gps_speed(), self)
+        self.data.slip = self.gps.slip = wheel_slip.WheelSlip(self.data, self.gps.driving, self)
         self.tpms = hw_sim.TpmsSim(self)
         # a lap driver (GPS panel) drives speed, rpm, gear and the brake light
         self.gps.on_drive = self._on_lap_drive
@@ -732,6 +788,13 @@ class MainWindow(QMainWindow):
         folder_btn.setToolTip(DASHES_DIR)
         folder_btn.clicked.connect(
             lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(DASHES_DIR)))
+        front_box = QCheckBox("Show IC7 front")          # see qmlcompat/Stage.qml
+        front_box.setToolTip("On: the dash as it looks in the IC7, its edges behind the window.\n"
+                             "Off: the whole 800 x 480 picture.")
+        front_box.setChecked(True)
+        front_box.toggled.connect(
+            lambda on: self.stage is not None and self.stage.setProperty("showFront", on))
+        self.statusBar().addPermanentWidget(front_box)
         self.statusBar().addPermanentWidget(folder_btn)
         if PATHS.mode != "source":
             if PATHS.mode == "documents" and PATHS.note:
@@ -798,7 +861,8 @@ class MainWindow(QMainWindow):
             panel_h += body.sizeHint().height()
         # The render area has its own minimum; take whichever side is taller.
         content_h = max(self.view.minimumHeight(), panel_h)
-        win_w, win_h = 1200, content_h + 56 + self.statusBar().sizeHint().height()     # + window chrome / margins
+        # the dash opens at 1:1 (800 x 480 screen pixels) inside the IC7 front; the panel scrolls
+        win_w, win_h = 1551, min(content_h + 56 + self.statusBar().sizeHint().height(), 731)
 
         screen = QApplication.primaryScreen()
         if screen is not None:
@@ -921,6 +985,7 @@ class MainWindow(QMainWindow):
         url = QUrl.fromLocalFile(meta["entry_path"])
         self.webctl.clear_buttons()       # (the IC7 app clears the LAPTIMER page when the screen changes)
         if self.stage is not None:
+            self._odo_late()
             self.stage.setProperty("dashSource", url)
         if getattr(self, "hot", None) is not None:
             self.hot.set_roots([meta["dir"]])   # follow the selected dash
@@ -1037,6 +1102,49 @@ class MainWindow(QMainWindow):
                 "GPS paired: wrote laptimerdata/GPS_MAC_Address.txt (%s)" % hw_sim.SIM_MAC, 8000)
             self._reload_dash("GPS paired")
 
+    # ---- odometer as the unit gives it ------------------------------------
+    _odo_hold = False
+    _odo_gen = 0
+
+    def _odo_value(self):
+        """The car's odometer (tenths of a km): the Demo's running total, else the slider."""
+        if self.demo_timer.isActive():
+            return int(self._demo_odo)
+        return int(self.odo.real_value())
+
+    def _odo_late(self):
+        """On the unit a dash loads with odometer0data 0; the real value arrives about
+        1.5 s later (GARW Genie's ServiceReminder waits for it)."""
+        self._odo_gen += 1
+        gen = self._odo_gen
+        self._odo_hold = True
+        self.data.set("odometer0data", 0)
+
+        def arrive():
+            if gen == self._odo_gen:
+                self._odo_hold = False
+                self.data.set("odometer0data", self._odo_value())
+        QTimer.singleShot(1500, arrive)
+
+    def _odo_slid(self, x):
+        if not self._odo_hold:
+            self.data.set("odometer0data", int(x))
+        box = getattr(self, "service_box", None)
+        if box is not None:
+            box.refresh()
+
+    def _set_odo(self, tenths):
+        """Set the odometer exactly (the service panel)."""
+        tenths = max(0, int(tenths))
+        self.odo.set_real(tenths)
+        if self.demo_timer.isActive():
+            self._demo_odo = float(tenths)
+        if not self._odo_hold:
+            self.data.set("odometer0data", tenths)
+
+    def _ignition(self, why="ignition cycle"):
+        self._reload_dash(why)
+
     def _reload_dash(self, why=""):
         idx = self.dash_combo.currentIndex()
         if self.stage is None or not (0 <= idx < len(self.dashes)):
@@ -1057,6 +1165,7 @@ class MainWindow(QMainWindow):
         eng.collectGarbage()
         eng.trimComponentCache()        # NOT clearComponentCache: that would also
                                         # break Stage.qml's own live bindings
+        self._odo_late()
         self.stage.setProperty("dashSource", url)
         failed = bool(self.stage.property("dashFailed"))
         stamp = __import__("time").strftime("%H:%M:%S")
@@ -1241,6 +1350,11 @@ class MainWindow(QMainWindow):
         self.demo_speed_slider.valueChanged.connect(_on_demo_speed)
         sp.addWidget(self.demo_speed_slider, 1)
         sp.addWidget(self.demo_speed_lbl)
+        self.demo_modes = QCheckBox("Modes")
+        self.demo_modes.setToolTip("On: the Demo switches Sport and Race mode on and off.\n"
+                                   "Off: they stay as ticked in the Inputs panel.")
+        self.demo_modes.setChecked(True)
+        sp.addWidget(self.demo_modes)
         self.demo_speed_row.setVisible(False)     # only while demo runs
         outer.addWidget(self.demo_speed_row)
 
@@ -1374,14 +1488,24 @@ class MainWindow(QMainWindow):
         ov = QVBoxLayout(g_od)
         ov.setSpacing(2)
         ov.setContentsMargins(8, 4, 8, 4)
-        self.odo  = SliderRow("Odometer", 0, 200000, 42000, scale=100, unit="",
-                              on_change=lambda x: self.data.set("odometer0data", int(x)))
+        # odometer0data is tenths of a km (a dash shows odometer0data / 10 km)
+        self.odo  = SliderRow("Odometer", 0, 5000000, 42000, scale=1,
+                              text=lambda x: "{:,.0f} km".format(x / 10.0),
+                              on_change=self._odo_slid)
+        self.odo.value.setMinimumWidth(90)
         self.trip = SliderRow("Trip", 0, 9999, 123, scale=1, unit="",
                               on_change=lambda x: self.data.set("tripmileage0data", int(x) * 10))
         ov.addWidget(self.odo)
         ov.addWidget(self.trip)
         v.addWidget(g_od)
         self.analog_rows += [self.odo, self.trip]
+
+        # --- GARW Genie's service list on the unit (/opt/IC7/service.txt) ---
+        self.service_box = service_sim.service_group(
+            os.path.join(os.path.dirname(os.path.normpath(PATHS.configs)), IC7_FOLDER),
+            get_odo=lambda: self.data._v["odometer0data"] if not self._odo_hold else self._odo_value(),
+            set_odo=self._set_odo, ignition=self._ignition)
+        v.addWidget(self.service_box)
 
         # --- simulated hardware: GPS (RaceBox), TPMS, phone sound and the LAPTIMER page ---
         self.hw_boxes = [hw_sim.gps_group(self.gps, on_enable=self._pair_gps),
@@ -1455,7 +1579,8 @@ class MainWindow(QMainWindow):
         self.data.set("oilpressuredata", self.oilp.real_value())
         self.data.set("o2data", self.o2.real_value())
         self.data.set("geardata", GEARS[self.gear.currentIndex()][1])
-        self.data.set("odometer0data", int(self.odo.real_value()))
+        if not self._odo_hold:
+            self.data.set("odometer0data", int(self.odo.real_value()))
         self.data.set("tripmileage0data", int(self.trip.real_value()) * 10)
 
     # ---- demo loop -----------------------------------------------------
@@ -1485,7 +1610,7 @@ class MainWindow(QMainWindow):
             self.demo_timer.stop()
             # turn every demo-driven input back off (leave ignition on)
             for _label, m in INPUT_BITS:
-                if m != 0x01:
+                if m != 0x01 and (self.demo_modes.isChecked() or m not in (0x800000, 0x1000000)):
                     self._demo_input(m, False)
 
     def _demo_tick(self):
@@ -1592,7 +1717,8 @@ class MainWindow(QMainWindow):
         self.data.set("oilpressuredata", oilp)
         self.data.set("oiltempdata", oilt)
         self.data.set("batteryvoltagedata", batt)
-        self.data.set("odometer0data", odo)
+        if not self._odo_hold:
+            self.data.set("odometer0data", odo)
         self.data.set("tripmileage0data", trip)
         self.data.set("o2data", o2v)
 
@@ -1630,10 +1756,11 @@ class MainWindow(QMainWindow):
         self._demo_input(0x04,       lamp)                          # lap marker
         self._demo_input(0x400000,   lamp)                          # service
         self._demo_input(0x1000,     lamp)                          # trip reset
-        # drive-mode flags cycle through the run
-        self._demo_input(0x1000000,  0.20 < t < 0.45)               # sport mode
+        # drive-mode flags cycle through the run (or stay as ticked in the Inputs panel)
+        if self.demo_modes.isChecked():
+            self._demo_input(0x1000000,  0.20 < t < 0.45)           # sport mode
+            self._demo_input(0x800000,   0.62 < t < 0.90)           # race mode
         self._demo_input(0x2000000,  0.45 < t < 0.62)               # cruise
-        self._demo_input(0x800000,   0.62 < t < 0.90)               # race mode
         # shift lights climb as revs approach redline
         self._demo_input(0x80000,    near_redline)                  # shift 1
         self._demo_input(0x100000,   shift_prog > 0.95)                  # shift 2

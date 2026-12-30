@@ -55,6 +55,20 @@ only the dash's own QML state (an open menu, a running animation) restarts.
 * Images aren't watched (Qt caches them); restart to see a changed PNG.
 * **Open dashes folder** (bottom-right) opens the folder in use.
 
+**IC7 front.** The dash is shown inside the IC7's own front, which hides the
+outer 6 to 7 pixels as the window in the body does. Untick **Show IC7 front**
+(bottom right) for the whole 800 x 480 picture.
+
+**Demo modes.** Untick **Modes** beside the Demo speed and the Demo leaves Sport
+and Race mode as ticked in the Inputs panel, so one mode can be watched for a
+whole run.
+
+**Wheelspin and lock-up.** Shift + double-click the "Dash:" label for the GPS
+panel, then hold **Wheelspin** or **Lock-up**: the wheel speed (`speeddata`) moves
+away from the GPS speed until you let go. Works with the Speed slider, the Demo
+and a lap driver. With the slider and the Demo the GPS speed arrives 0.2 s late
+(`GPS_LATE_S` in `wheel_slip.py`; 0 turns it off).
+
 **Console output in the packaged apps:** on Windows run *GARW Dash Simulator Console.exe*; on macOS double-click *Run with Terminal.command* (both ship in the release zip). Output is also written to `simulator_log.txt` beside `dashes/`.
 
 **Data folders.** Files a dash keeps in `/opt/IC7/laptimerdata/` on the unit
@@ -62,6 +76,28 @@ only the dash's own QML state (an open menu, a running animation) restarts.
 `laptimerdata/` folder beside `screen_configs/`, not into the settings folder.
 LapTimer files an older simulator put in `screen_configs/` are moved there once,
 on start-up.
+
+**Files in `/opt/IC7/` itself.** A file directly in the unit's `/opt/IC7/`
+(GARW Genie's service list, `/opt/IC7/service.txt`) goes to an `IC7/` folder
+beside `screen_configs/`.
+
+**FileIO reads like the unit.** `openforreading()` then `readopenfile(i)` gives
+line `i` once: a second `readopenfile()` before opening again gives `""`, as on
+the IC7, so re-open before each line. A dash that reads several lines from one
+open gets a `FileIO (...)` note on the console. A missing file fires
+`error("can't open ...")`.
+
+**Service reminder.** The *Service reminder* group (under *Odometer / trip*)
+shows the `service.txt` on the "unit" and what is due at the current odometer,
+by the same rules as GARW Genie's `ServiceReminder.qml` banner. You can:
+
+* set the odometer exactly in mi or km;
+* copy GARW Genie's own copy (`~/.garw_genie/service.txt`) or any test file to the unit, or remove it;
+* run an *Ignition cycle*.
+
+As on the unit, a dash loads with `rpmtest.odometer0data` at 0, and the real
+odometer (tenths of a km) arrives about 1.5 s later. The banner checks once per
+load, so run an *Ignition cycle* after moving the odometer.
 
 **Dashes that load other dashes.** A dash can load another library dash, as
 the unit does from `/opt/IC7/library/<Name>/` (for example, a "second page"

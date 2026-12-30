@@ -77,6 +77,7 @@ class Paths(object):
         self.dashes = os.path.join(user, "dashes")
         self.configs = os.path.join(user, "screen_configs")
         self.laptimerdata = os.path.join(user, "laptimerdata")   # /opt/IC7/laptimerdata
+        self.ic7 = os.path.join(user, "IC7")                     # files directly in /opt/IC7 (service.txt)
         self.log = os.path.join(user, LOG_NAME) if mode != "source" else None
         self.note = ""                       # why this folder was chosen (if noteworthy)
 

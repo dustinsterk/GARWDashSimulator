@@ -80,6 +80,8 @@ else:
                                  QCheckBox, QComboBox, QSpinBox, QDoubleSpinBox,
                                  QSlider, QWidget, QStyleFactory, QPushButton, QGridLayout)
 
+import wheel_slip    # needs the Qt binding imported above
+
 G = 9.80665
 KPA_PER_PSI = 6.894757
 SIM_MAC = "D0:0D:5E:00:00:01"          # the simulated RaceBox's Bluetooth address
@@ -213,6 +215,7 @@ def gps_itow_ms(unix_s):
 # ---------------------------------------------------------------------------
 class RaceBoxSim(QObject):
     latestDataChanged = Signal()
+    dataReceived = Signal("QVariantMap", arguments=["data"])   # the firmware's own name for it
     connectedChanged = Signal(bool)
     statusUpdated = Signal(str)
 
@@ -448,6 +451,7 @@ class RaceBoxSim(QObject):
         }
         self.packets += 1
         self.latestDataChanged.emit()
+        self.dataReceived.emit(self._data)
 
 
 def pair_mac_file(data_dir, mac=SIM_MAC):
@@ -938,6 +942,9 @@ def gps_group(sim, on_enable=None):
     hz = QSpinBox(); hz.setRange(1, 50); hz.setValue(sim.hz); hz.setSuffix(" Hz")
     hz.setToolTip("Fix rate: a RaceBox Micro runs at 25 Hz")
     v.addLayout(_row(en, 1, QLabel("Rate"), hz))
+
+    if getattr(sim, "slip", None) is not None:      # wheel speed away from the GPS speed
+        v.addLayout(_row(QLabel("Hold for"), *wheel_slip.slip_buttons(sim.slip)))
 
     course = _combo([c[0] for c in COURSES], 10)
     course.setToolTip("Where the simulated car drives: start/finish, then every split\n"
